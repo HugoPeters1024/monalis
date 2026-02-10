@@ -8,7 +8,9 @@ use bevy::{
         render_asset::RenderAssets,
         render_graph::{self, RenderGraph, RenderLabel},
         render_resource::{
-            binding_types::{storage_buffer_sized, texture_2d, texture_storage_2d, uniform_buffer},
+            binding_types::{
+                storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer,
+            },
             *,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue},
@@ -22,20 +24,22 @@ use rand::Rng as _;
 use std::borrow::Cow;
 use std::time::Instant;
 
-const SHADER_ASSET_PATH: &str = "shaders/anneal.wgsl";
+const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
+const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
 // Must match shader constants
-const NUM_TRIANGLES: u32 = 500;
+const NUM_TRIANGLES: u32 = 100;
 const FLOATS_PER_TRIANGLE: u32 = 10;
-const NUM_INSTANCES: u32 = 12;
-const STATE_SIZE: u32 = 16; // per instance state floats
+const STATE_SIZE: u32 = 16;
 const IMG_W: u32 = 200;
 const IMG_H: u32 = 298;
-const GRID_COLS: u32 = 4;
-const GRID_ROWS: u32 = 3;
+const GRID_COLS: u32 = 6;
+const GRID_ROWS: u32 = 4;
+const NUM_INSTANCES: u32 = GRID_COLS * GRID_ROWS;
 const TOTAL_W: u32 = IMG_W * GRID_COLS;
 const TOTAL_H: u32 = IMG_H * GRID_ROWS;
-const ITERS_PER_FRAME: u32 = 10;
+const ITERS_PER_FRAME: u32 = 50;
+const MAX_ITERATIONS: u32 = 5_000_000;
 
 #[derive(Clone, Copy, Pod, Zeroable, ShaderType)]
 #[repr(C)]
@@ -77,18 +81,17 @@ fn setup(
     mut buffers: ResMut<Assets<ShaderStorageBuffer>>,
     asset_server: Res<AssetServer>,
 ) {
-    // Load the Mona Lisa target image
     let target_handle: Handle<Image> = asset_server.load("mona_lisa.png");
 
-    // Create output texture for the full grid
+    // Output texture: used as render target AND read by compute score shader
     let mut output_image =
         Image::new_target_texture(TOTAL_W, TOTAL_H, TextureFormat::Rgba8Unorm, None);
     output_image.asset_usage = RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD;
     output_image.texture_descriptor.usage =
-        TextureUsages::COPY_DST | TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING;
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
     let output_handle = images.add(output_image);
 
-    // Initialize triangle data on CPU
+    // Initialize triangle data
     let mut rng = rand::thread_rng();
     let total_triangle_floats = (NUM_INSTANCES * NUM_TRIANGLES * FLOATS_PER_TRIANGLE) as usize;
     let mut triangle_data = vec![0.0f32; total_triangle_floats];
@@ -96,53 +99,51 @@ fn setup(
     for i in 0..NUM_INSTANCES {
         for t in 0..NUM_TRIANGLES {
             let off = ((i * NUM_TRIANGLES + t) * FLOATS_PER_TRIANGLE) as usize;
-            // Random vertex positions [0, 1]
             for v in 0..3 {
                 triangle_data[off + (v as usize) * 2] = rng.r#gen::<f32>();
                 triangle_data[off + (v as usize) * 2 + 1] = rng.r#gen::<f32>();
             }
-            // Random color [0, 1]
             triangle_data[off + 6] = rng.r#gen::<f32>();
             triangle_data[off + 7] = rng.r#gen::<f32>();
             triangle_data[off + 8] = rng.r#gen::<f32>();
-            // Random alpha [0.02, 0.8]
             triangle_data[off + 9] = rng.r#gen::<f32>() * 0.78 + 0.02;
         }
     }
+
+    // Triangle buffer as ShaderStorageBuffer (shared between render and compute)
+    let mut tri_buf = ShaderStorageBuffer::from(triangle_data.clone());
+    tri_buf.buffer_description.usage |= BufferUsages::COPY_SRC;
+    let triangle_handle = buffers.add(tri_buf);
 
     // Initialize per-instance state
     let total_state_floats = (NUM_INSTANCES * STATE_SIZE) as usize;
     let mut state_data = vec![0.0f32; total_state_floats];
     for i in 0..NUM_INSTANCES {
         let off = (i * STATE_SIZE) as usize;
-        // rng_state (as f32 bits)
         let rng_seed: u32 = rng.r#gen();
         state_data[off] = f32::from_bits(rng_seed);
-        // iteration = 0
         state_data[off + 1] = f32::from_bits(0u32);
-        // current_score = max
         state_data[off + 2] = f32::from_bits(u32::MAX);
-        // best_score = max
         state_data[off + 3] = f32::from_bits(u32::MAX);
-        // temperature = 1.0
         state_data[off + 4] = 1.0;
     }
 
-    // Score buffers (one u32 per instance)
-    let scores_data = vec![0u32; NUM_INSTANCES as usize];
-
-    // prev_scores as a ShaderStorageBuffer so we can use Readback
-    let prev_scores_data: Vec<u32> = vec![u32::MAX; NUM_INSTANCES as usize];
-    let mut prev_scores_buf = ShaderStorageBuffer::from(prev_scores_data.clone());
-    prev_scores_buf.buffer_description.usage |= BufferUsages::COPY_SRC;
-    let prev_scores_handle = buffers.add(prev_scores_buf);
-
-    // state as a ShaderStorageBuffer so we can use Readback
     let mut state_buf = ShaderStorageBuffer::from(state_data.clone());
     state_buf.buffer_description.usage |= BufferUsages::COPY_SRC;
     let state_handle = buffers.add(state_buf);
 
-    // Spawn a readback entity for the prev_scores buffer
+    // Score buffers
+    let scores_data = vec![0u32; NUM_INSTANCES as usize];
+    let mut scores_buf = ShaderStorageBuffer::from(scores_data);
+    scores_buf.buffer_description.usage |= BufferUsages::COPY_SRC;
+    let scores_handle = buffers.add(scores_buf);
+
+    let prev_scores_data: Vec<u32> = vec![u32::MAX; NUM_INSTANCES as usize];
+    let mut prev_scores_buf = ShaderStorageBuffer::from(prev_scores_data);
+    prev_scores_buf.buffer_description.usage |= BufferUsages::COPY_SRC;
+    let prev_scores_handle = buffers.add(prev_scores_buf);
+
+    // Readback for scores
     commands
         .spawn(Readback::buffer(prev_scores_handle.clone()))
         .observe(
@@ -154,13 +155,12 @@ fn setup(
             },
         );
 
-    // Spawn a readback entity for the state buffer (to read iteration counts)
+    // Readback for state (iteration counts)
     commands
         .spawn(Readback::buffer(state_handle.clone()))
         .observe(
             |event: On<ReadbackComplete>, mut stats: ResMut<AnnealStats>| {
                 let data: Vec<f32> = event.to_shader_type();
-                // Extract iteration (index 1) from each instance's state block
                 let mut iters = Vec::with_capacity(NUM_INSTANCES as usize);
                 for i in 0..NUM_INSTANCES as usize {
                     let off = i * STATE_SIZE as usize;
@@ -174,7 +174,7 @@ fn setup(
             },
         );
 
-    // Display the output as a sprite
+    // Display sprite
     commands.spawn((Sprite {
         image: output_handle.clone(),
         custom_size: Some(Vec2::new(TOTAL_W as f32, TOTAL_H as f32)),
@@ -185,12 +185,14 @@ fn setup(
     commands.insert_resource(AnnealResources {
         output_image: output_handle,
         target_image: target_handle,
-        triangle_data,
-        scores_data,
+        triangle_handle,
         state_handle,
+        scores_handle,
         prev_scores_handle,
     });
 }
+
+// ---- Stats ----
 
 #[derive(Resource)]
 struct AnnealStats {
@@ -208,8 +210,6 @@ impl Default for AnnealStats {
         }
     }
 }
-
-const MAX_ITERATIONS: u32 = 100_000;
 
 fn print_stats(mut stats: ResMut<AnnealStats>) {
     if stats.last_print.elapsed().as_secs_f32() < 2.0 {
@@ -230,25 +230,29 @@ fn print_stats(mut stats: ResMut<AnnealStats>) {
     let max_n = max as f64 / (pixels * 1000.0);
     let avg_n = avg / (pixels * 1000.0);
 
-    // Use the max iteration across instances as the progress indicator
-    let iter_min = stats.latest_iterations.iter().copied().min().unwrap_or(0);
     let iter_max = stats.latest_iterations.iter().copied().max().unwrap_or(0);
 
     println!(
-        "iter: {}/{} (min {})  best: {:.4}  worst: {:.4}  avg: {:.4}",
-        iter_max, MAX_ITERATIONS, iter_min, min_n, max_n, avg_n
+        "iter: {}/{} best: {:.4}  worst: {:.4}  avg: {:.4}",
+        iter_max, MAX_ITERATIONS, min_n, max_n, avg_n
     );
+    use std::io::Write;
+    std::io::stdout().flush().ok();
 }
+
+// ---- Resources ----
 
 #[derive(Resource, Clone, ExtractResource)]
 struct AnnealResources {
     output_image: Handle<Image>,
     target_image: Handle<Image>,
-    triangle_data: Vec<f32>,
-    scores_data: Vec<u32>,
+    triangle_handle: Handle<ShaderStorageBuffer>,
     state_handle: Handle<ShaderStorageBuffer>,
+    scores_handle: Handle<ShaderStorageBuffer>,
     prev_scores_handle: Handle<ShaderStorageBuffer>,
 }
+
+// ---- Plugin ----
 
 struct AnnealPlugin;
 
@@ -260,10 +264,10 @@ impl Plugin for AnnealPlugin {
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app
-            .add_systems(RenderStartup, init_anneal_pipeline)
+            .add_systems(RenderStartup, init_pipelines)
             .add_systems(
                 Render,
-                prepare_anneal_bind_group.in_set(RenderSystems::PrepareBindGroups),
+                prepare_bind_groups.in_set(RenderSystems::PrepareBindGroups),
             );
 
         let mut render_graph = render_app.world_mut().resource_mut::<RenderGraph>();
@@ -275,115 +279,177 @@ impl Plugin for AnnealPlugin {
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
 struct AnnealLabel;
 
+// ---- Pipelines ----
+
 #[derive(Resource)]
-struct AnnealPipeline {
-    bind_group_layout: BindGroupLayoutDescriptor,
+struct AnnealPipelines {
+    // Compute pipelines
+    compute_bind_group_layout: BindGroupLayoutDescriptor,
     mutate_pipeline: CachedComputePipelineId,
-    render_pipeline: CachedComputePipelineId,
+    score_pipeline: CachedComputePipelineId,
     decide_pipeline: CachedComputePipelineId,
+    // Render pipeline for triangle rasterization
+    render_bind_group_layout: BindGroupLayoutDescriptor,
+    triangle_pipeline: CachedRenderPipelineId,
 }
 
-fn init_anneal_pipeline(
+fn init_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let bind_group_layout = BindGroupLayoutDescriptor::new(
-        "AnnealBindGroupLayout",
+    // ---- Compute bind group layout ----
+    // 0: params, 1: triangles (rw), 2: state (rw), 3: target_tex, 4: rendered_tex, 5: scores (rw), 6: prev_scores (rw)
+    let compute_bind_group_layout = BindGroupLayoutDescriptor::new(
+        "AnnealComputeLayout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
             (
-                // 0: params uniform
                 uniform_buffer::<GpuParams>(false),
-                // 1: triangles storage buffer (read_write)
-                storage_buffer_sized(false, None),
-                // 2: state storage buffer (read_write)
-                storage_buffer_sized(false, None),
-                // 3: target texture (sampled)
-                texture_2d(TextureSampleType::Float { filterable: false }),
-                // 4: output texture (storage, write)
-                texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
-                // 5: scores storage buffer (read_write)
-                storage_buffer_sized(false, None),
-                // 6: prev_scores storage buffer (read_write)
-                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None), // triangles
+                storage_buffer_sized(false, None), // state
+                texture_2d(TextureSampleType::Float { filterable: false }), // target
+                texture_2d(TextureSampleType::Float { filterable: false }), // rendered
+                storage_buffer_sized(false, None), // scores
+                storage_buffer_sized(false, None), // prev_scores
             ),
         ),
     );
 
-    let shader = asset_server.load(SHADER_ASSET_PATH);
+    let compute_shader = asset_server.load(COMPUTE_SHADER_PATH);
 
     let mutate_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("anneal_mutate".into()),
-        layout: vec![bind_group_layout.clone()],
-        shader: shader.clone(),
+        layout: vec![compute_bind_group_layout.clone()],
+        shader: compute_shader.clone(),
         entry_point: Some(Cow::from("mutate")),
         ..default()
     });
 
-    let render_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-        label: Some("anneal_render".into()),
-        layout: vec![bind_group_layout.clone()],
-        shader: shader.clone(),
-        entry_point: Some(Cow::from("render_and_score")),
+    let score_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("anneal_score".into()),
+        layout: vec![compute_bind_group_layout.clone()],
+        shader: compute_shader.clone(),
+        entry_point: Some(Cow::from("score")),
         ..default()
     });
 
     let decide_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("anneal_decide".into()),
-        layout: vec![bind_group_layout.clone()],
-        shader,
+        layout: vec![compute_bind_group_layout.clone()],
+        shader: compute_shader,
         entry_point: Some(Cow::from("decide")),
         ..default()
     });
 
-    commands.insert_resource(AnnealPipeline {
-        bind_group_layout,
+    // ---- Render bind group layout ----
+    // 0: params, 1: triangles (read-only for vertex shader)
+    let render_bind_group_layout = BindGroupLayoutDescriptor::new(
+        "AnnealRenderLayout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::VERTEX,
+            (
+                uniform_buffer::<GpuParams>(false),
+                storage_buffer_read_only_sized(false, None),
+            ),
+        ),
+    );
+
+    let triangle_shader = asset_server.load(TRIANGLE_SHADER_PATH);
+
+    let triangle_pipeline = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("anneal_triangle_render".into()),
+        layout: vec![render_bind_group_layout.clone()],
+        vertex: VertexState {
+            shader: triangle_shader.clone(),
+            entry_point: Some(Cow::from("vs_main")),
+            shader_defs: vec![],
+            buffers: vec![], // No vertex buffers - we read from storage buffer
+        },
+        fragment: Some(FragmentState {
+            shader: triangle_shader,
+            entry_point: Some(Cow::from("fs_main")),
+            shader_defs: vec![],
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::SrcAlpha,
+                        dst_factor: BlendFactor::OneMinusSrcAlpha,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::OneMinusSrcAlpha,
+                        operation: BlendOperation::Add,
+                    },
+                }),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            ..default()
+        },
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        push_constant_ranges: vec![],
+        zero_initialize_workgroup_memory: false,
+    });
+
+    commands.insert_resource(AnnealPipelines {
+        compute_bind_group_layout,
         mutate_pipeline,
-        render_pipeline,
+        score_pipeline,
         decide_pipeline,
+        render_bind_group_layout,
+        triangle_pipeline,
     });
 }
 
-#[derive(Resource)]
-struct AnnealBindGroup(BindGroup);
+// ---- Bind Groups ----
 
 #[derive(Resource)]
-struct AnnealGpuBuffers {
+struct AnnealBindGroups {
+    compute_bind_group: BindGroup,
+    render_bind_group: BindGroup,
     params_buffer: Buffer,
-    triangle_buffer: Buffer,
-    scores_buffer: Buffer,
+    output_texture_view: TextureView,
 }
 
-fn prepare_anneal_bind_group(
+fn prepare_bind_groups(
     mut commands: Commands,
-    pipeline: Res<AnnealPipeline>,
+    pipelines: Res<AnnealPipelines>,
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
     _render_queue: Res<RenderQueue>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     gpu_buffers: Res<RenderAssets<GpuShaderStorageBuffer>>,
     anneal_res: Res<AnnealResources>,
-    existing_buffers: Option<Res<AnnealGpuBuffers>>,
+    existing: Option<Res<AnnealBindGroups>>,
 ) {
-    // Get GPU images
     let Some(output_gpu) = gpu_images.get(&anneal_res.output_image) else {
         return;
     };
     let Some(target_gpu) = gpu_images.get(&anneal_res.target_image) else {
         return;
     };
-    // Get the GPU buffers from assets
-    let Some(prev_scores_gpu) = gpu_buffers.get(&anneal_res.prev_scores_handle) else {
+    let Some(triangles_gpu) = gpu_buffers.get(&anneal_res.triangle_handle) else {
         return;
     };
     let Some(state_gpu) = gpu_buffers.get(&anneal_res.state_handle) else {
         return;
     };
+    let Some(scores_gpu) = gpu_buffers.get(&anneal_res.scores_handle) else {
+        return;
+    };
+    let Some(prev_scores_gpu) = gpu_buffers.get(&anneal_res.prev_scores_handle) else {
+        return;
+    };
 
-    // Create or reuse GPU buffers (except prev_scores and state which come from assets)
-    let buffers = if let Some(existing) = existing_buffers {
-        existing.into_inner().clone()
+    // Create or reuse params buffer
+    let params_buffer = if let Some(ref existing) = existing {
+        existing.params_buffer.clone()
     } else {
         let params = GpuParams {
             img_w: IMG_W,
@@ -395,60 +461,47 @@ fn prepare_anneal_bind_group(
             total_w: TOTAL_W,
             total_h: TOTAL_H,
         };
-
-        let params_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+        render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("anneal_params"),
             contents: bytemuck::bytes_of(&params),
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        });
-
-        let triangle_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("anneal_triangles"),
-            contents: bytemuck::cast_slice(&anneal_res.triangle_data),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        });
-
-        let scores_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("anneal_scores"),
-            contents: bytemuck::cast_slice(&anneal_res.scores_data),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        });
-
-        let buffers = AnnealGpuBuffers {
-            params_buffer,
-            triangle_buffer,
-            scores_buffer,
-        };
-        commands.insert_resource(buffers.clone());
-        buffers
+        })
     };
 
-    let bind_group = render_device.create_bind_group(
-        Some("anneal_bind_group"),
-        &pipeline_cache.get_bind_group_layout(&pipeline.bind_group_layout),
+    // Compute bind group
+    let compute_bind_group = render_device.create_bind_group(
+        Some("anneal_compute_bg"),
+        &pipeline_cache.get_bind_group_layout(&pipelines.compute_bind_group_layout),
         &BindGroupEntries::sequential((
-            buffers.params_buffer.as_entire_buffer_binding(),
-            buffers.triangle_buffer.as_entire_buffer_binding(),
+            params_buffer.as_entire_buffer_binding(),
+            triangles_gpu.buffer.as_entire_buffer_binding(),
             state_gpu.buffer.as_entire_buffer_binding(),
             &target_gpu.texture_view,
             &output_gpu.texture_view,
-            buffers.scores_buffer.as_entire_buffer_binding(),
+            scores_gpu.buffer.as_entire_buffer_binding(),
             prev_scores_gpu.buffer.as_entire_buffer_binding(),
         )),
     );
 
-    commands.insert_resource(AnnealBindGroup(bind_group));
+    // Render bind group
+    let render_bind_group = render_device.create_bind_group(
+        Some("anneal_render_bg"),
+        &pipeline_cache.get_bind_group_layout(&pipelines.render_bind_group_layout),
+        &BindGroupEntries::sequential((
+            params_buffer.as_entire_buffer_binding(),
+            triangles_gpu.buffer.as_entire_buffer_binding(),
+        )),
+    );
+
+    commands.insert_resource(AnnealBindGroups {
+        compute_bind_group,
+        render_bind_group,
+        params_buffer,
+        output_texture_view: output_gpu.texture_view.clone(),
+    });
 }
 
-impl Clone for AnnealGpuBuffers {
-    fn clone(&self) -> Self {
-        Self {
-            params_buffer: self.params_buffer.clone(),
-            triangle_buffer: self.triangle_buffer.clone(),
-            scores_buffer: self.scores_buffer.clone(),
-        }
-    }
-}
+// ---- Render Graph Node ----
 
 enum AnnealState {
     Loading,
@@ -469,41 +522,52 @@ impl Default for AnnealNode {
 
 impl render_graph::Node for AnnealNode {
     fn update(&mut self, world: &mut World) {
-        let pipeline = world.resource::<AnnealPipeline>();
+        let pipeline = world.resource::<AnnealPipelines>();
         let pipeline_cache = world.resource::<PipelineCache>();
 
         match self.state {
             AnnealState::Loading => {
-                // Check if all three pipelines are ready
-                let mutate_ready = matches!(
-                    pipeline_cache.get_compute_pipeline_state(pipeline.mutate_pipeline),
-                    CachedPipelineState::Ok(_)
-                );
+                let all_compute_ready = [
+                    pipeline.mutate_pipeline,
+                    pipeline.score_pipeline,
+                    pipeline.decide_pipeline,
+                ]
+                .iter()
+                .all(|&pid| {
+                    matches!(
+                        pipeline_cache.get_compute_pipeline_state(pid),
+                        CachedPipelineState::Ok(_)
+                    )
+                });
+
                 let render_ready = matches!(
-                    pipeline_cache.get_compute_pipeline_state(pipeline.render_pipeline),
-                    CachedPipelineState::Ok(_)
-                );
-                let decide_ready = matches!(
-                    pipeline_cache.get_compute_pipeline_state(pipeline.decide_pipeline),
+                    pipeline_cache.get_render_pipeline_state(pipeline.triangle_pipeline),
                     CachedPipelineState::Ok(_)
                 );
 
-                if mutate_ready && render_ready && decide_ready {
+                if all_compute_ready && render_ready {
                     self.state = AnnealState::Running;
                 }
 
                 // Check for errors
                 for pid in [
                     pipeline.mutate_pipeline,
-                    pipeline.render_pipeline,
+                    pipeline.score_pipeline,
                     pipeline.decide_pipeline,
                 ] {
                     if let CachedPipelineState::Err(err) =
                         pipeline_cache.get_compute_pipeline_state(pid)
                     {
                         if !matches!(err, PipelineCacheError::ShaderNotLoaded(_)) {
-                            panic!("Pipeline error: {err}");
+                            panic!("Compute pipeline error: {err}");
                         }
+                    }
+                }
+                if let CachedPipelineState::Err(err) =
+                    pipeline_cache.get_render_pipeline_state(pipeline.triangle_pipeline)
+                {
+                    if !matches!(err, PipelineCacheError::ShaderNotLoaded(_)) {
+                        panic!("Render pipeline error: {err}");
                     }
                 }
             }
@@ -521,65 +585,90 @@ impl render_graph::Node for AnnealNode {
             return Ok(());
         }
 
-        let Some(bind_group) = world.get_resource::<AnnealBindGroup>() else {
+        let Some(bind_groups) = world.get_resource::<AnnealBindGroups>() else {
             return Ok(());
         };
 
         let pipeline_cache = world.resource::<PipelineCache>();
-        let pipeline = world.resource::<AnnealPipeline>();
+        let pipelines = world.resource::<AnnealPipelines>();
 
         let mutate_pl = pipeline_cache
-            .get_compute_pipeline(pipeline.mutate_pipeline)
+            .get_compute_pipeline(pipelines.mutate_pipeline)
             .unwrap();
-        let render_pl = pipeline_cache
-            .get_compute_pipeline(pipeline.render_pipeline)
+        let score_pl = pipeline_cache
+            .get_compute_pipeline(pipelines.score_pipeline)
             .unwrap();
         let decide_pl = pipeline_cache
-            .get_compute_pipeline(pipeline.decide_pipeline)
+            .get_compute_pipeline(pipelines.decide_pipeline)
+            .unwrap();
+        let triangle_pl = pipeline_cache
+            .get_render_pipeline(pipelines.triangle_pipeline)
             .unwrap();
 
         let wg_x = (IMG_W + 7) / 8;
         let wg_y = (IMG_H + 7) / 8;
+        let total_vertices = NUM_INSTANCES * NUM_TRIANGLES * 3;
 
         for _ in 0..ITERS_PER_FRAME {
-            // Pass 1: Mutate
+            // 1. Mutate (compute)
             {
                 let mut pass =
                     render_context
                         .command_encoder()
                         .begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("anneal_mutate_pass"),
+                            label: Some("anneal_mutate"),
                             ..default()
                         });
-                pass.set_bind_group(0, &bind_group.0, &[]);
+                pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
                 pass.set_pipeline(mutate_pl);
                 pass.dispatch_workgroups(NUM_INSTANCES, 1, 1);
             }
 
-            // Pass 2: Render and Score
+            // 2. Render triangles (render pass into output texture)
+            {
+                let mut pass =
+                    render_context
+                        .command_encoder()
+                        .begin_render_pass(&RenderPassDescriptor {
+                            label: Some("anneal_triangle_render"),
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: &bind_groups.output_texture_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Operations::default(),
+                            })],
+                            depth_stencil_attachment: None,
+                            ..default()
+                        });
+                pass.set_pipeline(triangle_pl);
+                pass.set_bind_group(0, &bind_groups.render_bind_group, &[]);
+                pass.draw(0..total_vertices, 0..1);
+            }
+
+            // 3. Score (compute - compare rendered vs target)
             {
                 let mut pass =
                     render_context
                         .command_encoder()
                         .begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("anneal_render_pass"),
+                            label: Some("anneal_score"),
                             ..default()
                         });
-                pass.set_bind_group(0, &bind_group.0, &[]);
-                pass.set_pipeline(render_pl);
+                pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
+                pass.set_pipeline(score_pl);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
 
-            // Pass 3: Decide
+            // 4. Decide (compute - accept/reject)
             {
                 let mut pass =
                     render_context
                         .command_encoder()
                         .begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("anneal_decide_pass"),
+                            label: Some("anneal_decide"),
                             ..default()
                         });
-                pass.set_bind_group(0, &bind_group.0, &[]);
+                pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
                 pass.set_pipeline(decide_pl);
                 pass.dispatch_workgroups(NUM_INSTANCES, 1, 1);
             }
