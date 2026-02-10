@@ -8,7 +8,7 @@ const IMG_W: u32 = #{IMG_W}u;
 const IMG_H: u32 = #{IMG_H}u;
 const MAX_ITERATIONS: u32 = #{MAX_ITERATIONS}u;
 const NUM_INSTANCES: u32 = #{NUM_INSTANCES}u;
-const FINAL_TEMP: f32 = 0.0005;
+const FINAL_TEMP: f32 = 0.00001;
 const STATE_SIZE: u32 = #{STATE_SIZE}u;
 
 struct Params {
@@ -137,39 +137,64 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---- PASS 2 (after rasterization): Score by comparing rendered vs target ----
+// Dispatched as (ceil(IMG_W/8), ceil(IMG_H/8), NUM_INSTANCES)
+// Each workgroup handles one 8x8 tile for one instance.
+// Uses workgroup-local reduction to minimize atomic contention.
+var<workgroup> wg_error: atomic<u32>;
+
 @compute @workgroup_size(8, 8)
-fn score(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn score(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
     let px = gid.x;
     let py = gid.y;
+    let instance = gid.z;
 
-    if px >= IMG_W || py >= IMG_H {
-        return;
+    // First thread in workgroup initializes the shared accumulator
+    if local_idx == 0u {
+        atomicStore(&wg_error, 0u);
     }
+    workgroupBarrier();
 
-    let target_color = textureLoad(target_tex, vec2<i32>(i32(px), i32(py)), 0);
-
-    for (var instance = 0u; instance < NUM_INSTANCES; instance++) {
+    if px < IMG_W && py < IMG_H && instance < NUM_INSTANCES {
         let s_off = get_state_offset(instance);
         let iteration = bitcast<u32>(state[s_off + 1u]);
-        if iteration >= MAX_ITERATIONS {
-            continue;
+
+        if iteration < MAX_ITERATIONS {
+            let target_color = textureLoad(target_tex, vec2<i32>(i32(px), i32(py)), 0);
+
+            // Read the rendered pixel from the correct grid cell
+            let grid_col = instance % params.grid_cols;
+            let grid_row = instance / params.grid_cols;
+            let out_x = i32(grid_col * IMG_W + px);
+            let out_y = i32(grid_row * IMG_H + py);
+
+            let rendered_color = textureLoad(rendered_tex, vec2<i32>(out_x, out_y), 0);
+
+            let dr = rendered_color.r - target_color.r;
+            let dg = rendered_color.g - target_color.g;
+            let db = rendered_color.b - target_color.b;
+            let dr2 = dr * dr;
+            let dg2 = dg * dg;
+            let db2 = db * db;
+            // Perceptual weights (Rec. 601 luminance coefficients)
+            let pixel_error = 0.299 * dr2 * dr2 + 0.587 * dg2 * dg2 + 0.114 * db2 * db2;
+
+            let error_int = u32(pixel_error * 10000.0);
+            // Accumulate into workgroup-local atomic (much less contention)
+            atomicAdd(&wg_error, error_int);
         }
+    }
 
-        // Read the rendered pixel from the correct grid cell
-        let grid_col = instance % params.grid_cols;
-        let grid_row = instance / params.grid_cols;
-        let out_x = i32(grid_col * IMG_W + px);
-        let out_y = i32(grid_row * IMG_H + py);
+    workgroupBarrier();
 
-        let rendered_color = textureLoad(rendered_tex, vec2<i32>(out_x, out_y), 0);
-
-        let dr = rendered_color.r - target_color.r;
-        let dg = rendered_color.g - target_color.g;
-        let db = rendered_color.b - target_color.b;
-        let pixel_error = dr * dr + dg * dg + db * db;
-
-        let error_int = u32(pixel_error * 1000.0);
-        atomicAdd(&scores[instance], error_int);
+    // One thread per workgroup adds the local sum to the global score
+    if local_idx == 0u && instance < NUM_INSTANCES {
+        let local_sum = atomicLoad(&wg_error);
+        if local_sum > 0u {
+            atomicAdd(&scores[instance], local_sum);
+        }
     }
 }
 

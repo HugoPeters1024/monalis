@@ -29,7 +29,7 @@ const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
 const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
 // Single source of truth — injected into shaders via shader defs
-const NUM_TRIANGLES: u32 = 500;
+const NUM_TRIANGLES: u32 = 200;
 const FLOATS_PER_TRIANGLE: u32 = 10;
 const STATE_SIZE: u32 = 16;
 const IMG_W: u32 = 200;
@@ -40,7 +40,7 @@ const NUM_INSTANCES: u32 = GRID_COLS * GRID_ROWS;
 const TOTAL_W: u32 = IMG_W * GRID_COLS;
 const TOTAL_H: u32 = IMG_H * GRID_ROWS;
 const ITERS_PER_FRAME: u32 = 50;
-const MAX_ITERATIONS: u32 = 5_000_000;
+const MAX_ITERATIONS: u32 = 2_000_000;
 
 fn shader_defs() -> Vec<ShaderDefVal> {
     vec![
@@ -102,7 +102,7 @@ fn setup(
 
     // Output texture: used as render target AND read by compute score shader
     let mut output_image =
-        Image::new_target_texture(TOTAL_W, TOTAL_H, TextureFormat::Rgba8Unorm, None);
+        Image::new_target_texture(TOTAL_W, TOTAL_H, TextureFormat::Rgba8UnormSrgb, None);
     output_image.asset_usage = RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD;
     output_image.texture_descriptor.usage =
         TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
@@ -243,14 +243,14 @@ fn print_stats(mut stats: ResMut<AnnealStats>) {
     let avg = scores.iter().copied().map(|s| s as f64).sum::<f64>() / scores.len() as f64;
 
     let pixels = (IMG_W * IMG_H) as f64;
-    let min_n = min as f64 / (pixels * 1000.0);
-    let max_n = max as f64 / (pixels * 1000.0);
-    let avg_n = avg / (pixels * 1000.0);
+    let min_n = min as f64 / (pixels * 10000.0);
+    let max_n = max as f64 / (pixels * 10000.0);
+    let avg_n = avg / (pixels * 10000.0);
 
     let iter_max = stats.latest_iterations.iter().copied().max().unwrap_or(0);
 
     println!(
-        "iter: {}/{} best: {:.4}  worst: {:.4}  avg: {:.4}",
+        "iter: {}/{} best: {:.8}  worst: {:.8}  avg: {:.8}",
         iter_max, MAX_ITERATIONS, min_n, max_n, avg_n
     );
     use std::io::Write;
@@ -325,8 +325,8 @@ fn init_pipelines(
                 uniform_buffer::<GpuParams>(false),
                 storage_buffer_sized(false, None), // triangles
                 storage_buffer_sized(false, None), // state
-                texture_2d(TextureSampleType::Float { filterable: false }), // target
-                texture_2d(TextureSampleType::Float { filterable: false }), // rendered
+                texture_2d(TextureSampleType::Float { filterable: true }), // target (sRGB)
+                texture_2d(TextureSampleType::Float { filterable: true }), // rendered (sRGB)
                 storage_buffer_sized(false, None), // scores
                 storage_buffer_sized(false, None), // prev_scores
             ),
@@ -392,7 +392,7 @@ fn init_pipelines(
             entry_point: Some(Cow::from("fs_main")),
             shader_defs: defs,
             targets: vec![Some(ColorTargetState {
-                format: TextureFormat::Rgba8Unorm,
+                format: TextureFormat::Rgba8UnormSrgb,
                 blend: Some(BlendState {
                     color: BlendComponent {
                         src_factor: BlendFactor::SrcAlpha,
@@ -666,7 +666,7 @@ impl render_graph::Node for AnnealNode {
                 pass.draw(0..total_vertices, 0..1);
             }
 
-            // 3. Score (compute - compare rendered vs target)
+            // 3. Score (compute - compare rendered vs target, dispatched per-instance via z)
             {
                 let mut pass =
                     render_context
@@ -677,7 +677,7 @@ impl render_graph::Node for AnnealNode {
                         });
                 pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
                 pass.set_pipeline(score_pl);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.dispatch_workgroups(wg_x, wg_y, NUM_INSTANCES);
             }
 
             // 4. Decide (compute - accept/reject)
