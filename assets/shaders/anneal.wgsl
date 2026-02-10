@@ -2,13 +2,14 @@
 // Only handles: mutate, score (compare rendered vs target), decide
 // Triangle rendering is done by the rasterization pipeline
 
-const NUM_TRIANGLES: u32 = 100u;
-const FLOATS_PER_TRIANGLE: u32 = 10u;
-const IMG_W: u32 = 200u;
-const IMG_H: u32 = 298u;
-const MAX_ITERATIONS: u32 = 5000000u;
-const NUM_INSTANCES: u32 = 24u;
-const STATE_SIZE: u32 = 16u;
+const NUM_TRIANGLES: u32 = #{NUM_TRIANGLES}u;
+const FLOATS_PER_TRIANGLE: u32 = #{FLOATS_PER_TRIANGLE}u;
+const IMG_W: u32 = #{IMG_W}u;
+const IMG_H: u32 = #{IMG_H}u;
+const MAX_ITERATIONS: u32 = #{MAX_ITERATIONS}u;
+const NUM_INSTANCES: u32 = #{NUM_INSTANCES}u;
+const FINAL_TEMP: f32 = 0.0005;
+const STATE_SIZE: u32 = #{STATE_SIZE}u;
 
 struct Params {
     img_w: u32,
@@ -75,11 +76,9 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tri_idx = rand_u32(&rng) % NUM_TRIANGLES;
     let t_off = get_triangle_offset(instance, tri_idx);
 
-    // Temperature: exponential cooling — T = rate^iteration
-    // Rate chosen so that T ≈ 0.001 at MAX_ITERATIONS: rate = 0.001^(1/MAX_ITERATIONS)
-    // For large iteration counts, use: T = exp(iteration * ln(rate))
-    // ln(0.001) ≈ -6.9078
-    let temperature = exp(-6.9078 * f32(iteration) / f32(MAX_ITERATIONS));
+    // Temperature: exponential cooling — T = FINAL_TEMP^(iteration/MAX_ITERATIONS)
+    // Equivalent to geometric cooling with rate = FINAL_TEMP^(1/MAX_ITERATIONS)
+    let temperature = exp(log(FINAL_TEMP) * f32(iteration) / f32(MAX_ITERATIONS));
     state[s_off + 4u] = temperature;
 
     // Mutation strength proportional to temperature

@@ -19,6 +19,7 @@ use bevy::{
     },
     shader::PipelineCacheError,
 };
+use bevy::shader::ShaderDefVal;
 use bytemuck::{Pod, Zeroable};
 use rand::Rng as _;
 use std::borrow::Cow;
@@ -27,8 +28,8 @@ use std::time::Instant;
 const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
 const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
-// Must match shader constants
-const NUM_TRIANGLES: u32 = 100;
+// Single source of truth — injected into shaders via shader defs
+const NUM_TRIANGLES: u32 = 500;
 const FLOATS_PER_TRIANGLE: u32 = 10;
 const STATE_SIZE: u32 = 16;
 const IMG_W: u32 = 200;
@@ -40,6 +41,22 @@ const TOTAL_W: u32 = IMG_W * GRID_COLS;
 const TOTAL_H: u32 = IMG_H * GRID_ROWS;
 const ITERS_PER_FRAME: u32 = 50;
 const MAX_ITERATIONS: u32 = 5_000_000;
+
+fn shader_defs() -> Vec<ShaderDefVal> {
+    vec![
+        ShaderDefVal::UInt("NUM_TRIANGLES".into(), NUM_TRIANGLES),
+        ShaderDefVal::UInt("FLOATS_PER_TRIANGLE".into(), FLOATS_PER_TRIANGLE),
+        ShaderDefVal::UInt("STATE_SIZE".into(), STATE_SIZE),
+        ShaderDefVal::UInt("IMG_W".into(), IMG_W),
+        ShaderDefVal::UInt("IMG_H".into(), IMG_H),
+        ShaderDefVal::UInt("MAX_ITERATIONS".into(), MAX_ITERATIONS),
+        ShaderDefVal::UInt("NUM_INSTANCES".into(), NUM_INSTANCES),
+        ShaderDefVal::UInt("GRID_COLS".into(), GRID_COLS),
+        ShaderDefVal::UInt("GRID_ROWS".into(), GRID_ROWS),
+        ShaderDefVal::UInt("TOTAL_W".into(), TOTAL_W),
+        ShaderDefVal::UInt("TOTAL_H".into(), TOTAL_H),
+    ]
+}
 
 #[derive(Clone, Copy, Pod, Zeroable, ShaderType)]
 #[repr(C)]
@@ -106,7 +123,7 @@ fn setup(
             triangle_data[off + 6] = rng.r#gen::<f32>();
             triangle_data[off + 7] = rng.r#gen::<f32>();
             triangle_data[off + 8] = rng.r#gen::<f32>();
-            triangle_data[off + 9] = rng.r#gen::<f32>() * 0.78 + 0.02;
+            triangle_data[off + 9] = 0.01;
         }
     }
 
@@ -317,11 +334,13 @@ fn init_pipelines(
     );
 
     let compute_shader = asset_server.load(COMPUTE_SHADER_PATH);
+    let defs = shader_defs();
 
     let mutate_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("anneal_mutate".into()),
         layout: vec![compute_bind_group_layout.clone()],
         shader: compute_shader.clone(),
+        shader_defs: defs.clone(),
         entry_point: Some(Cow::from("mutate")),
         ..default()
     });
@@ -330,6 +349,7 @@ fn init_pipelines(
         label: Some("anneal_score".into()),
         layout: vec![compute_bind_group_layout.clone()],
         shader: compute_shader.clone(),
+        shader_defs: defs.clone(),
         entry_point: Some(Cow::from("score")),
         ..default()
     });
@@ -338,6 +358,7 @@ fn init_pipelines(
         label: Some("anneal_decide".into()),
         layout: vec![compute_bind_group_layout.clone()],
         shader: compute_shader,
+        shader_defs: defs.clone(),
         entry_point: Some(Cow::from("decide")),
         ..default()
     });
@@ -363,13 +384,13 @@ fn init_pipelines(
         vertex: VertexState {
             shader: triangle_shader.clone(),
             entry_point: Some(Cow::from("vs_main")),
-            shader_defs: vec![],
+            shader_defs: defs.clone(),
             buffers: vec![], // No vertex buffers - we read from storage buffer
         },
         fragment: Some(FragmentState {
             shader: triangle_shader,
             entry_point: Some(Cow::from("fs_main")),
-            shader_defs: vec![],
+            shader_defs: defs,
             targets: vec![Some(ColorTargetState {
                 format: TextureFormat::Rgba8Unorm,
                 blend: Some(BlendState {
