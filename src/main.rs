@@ -28,33 +28,54 @@ use std::time::Instant;
 const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
 const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
-// Single source of truth — injected into shaders via shader defs
-const NUM_TRIANGLES: u32 = 200;
+// Constants that don't depend on image size
+const NUM_TRIANGLES: u32 = 150;
 const FLOATS_PER_TRIANGLE: u32 = 10;
 const STATE_SIZE: u32 = 16;
-const IMG_W: u32 = 200;
-const IMG_H: u32 = 298;
 const GRID_COLS: u32 = 6;
 const GRID_ROWS: u32 = 4;
 const NUM_INSTANCES: u32 = GRID_COLS * GRID_ROWS;
-const TOTAL_W: u32 = IMG_W * GRID_COLS;
-const TOTAL_H: u32 = IMG_H * GRID_ROWS;
 const ITERS_PER_FRAME: u32 = 50;
-const MAX_ITERATIONS: u32 = 2_000_000;
+const MAX_ITERATIONS: u32 = 1_000_000;
 
-fn shader_defs() -> Vec<ShaderDefVal> {
+const DEFAULT_IMAGE: &str = "mona_lisa.png";
+
+/// Image dimensions derived at startup from the actual target image.
+#[derive(Resource, Clone, Copy, ExtractResource)]
+struct ImageDims {
+    img_w: u32,
+    img_h: u32,
+    total_w: u32,
+    total_h: u32,
+}
+
+impl ImageDims {
+    fn from_image_file(path: &std::path::Path) -> Self {
+        let img = image::open(path).unwrap_or_else(|e| {
+            panic!("Failed to open target image {}: {e}", path.display());
+        });
+        let img_w = img.width();
+        let img_h = img.height();
+        let total_w = img_w * GRID_COLS;
+        let total_h = img_h * GRID_ROWS;
+        println!("Target image: {}x{} -> grid {}x{}", img_w, img_h, total_w, total_h);
+        Self { img_w, img_h, total_w, total_h }
+    }
+}
+
+fn shader_defs(dims: &ImageDims) -> Vec<ShaderDefVal> {
     vec![
         ShaderDefVal::UInt("NUM_TRIANGLES".into(), NUM_TRIANGLES),
         ShaderDefVal::UInt("FLOATS_PER_TRIANGLE".into(), FLOATS_PER_TRIANGLE),
         ShaderDefVal::UInt("STATE_SIZE".into(), STATE_SIZE),
-        ShaderDefVal::UInt("IMG_W".into(), IMG_W),
-        ShaderDefVal::UInt("IMG_H".into(), IMG_H),
+        ShaderDefVal::UInt("IMG_W".into(), dims.img_w),
+        ShaderDefVal::UInt("IMG_H".into(), dims.img_h),
         ShaderDefVal::UInt("MAX_ITERATIONS".into(), MAX_ITERATIONS),
         ShaderDefVal::UInt("NUM_INSTANCES".into(), NUM_INSTANCES),
         ShaderDefVal::UInt("GRID_COLS".into(), GRID_COLS),
         ShaderDefVal::UInt("GRID_ROWS".into(), GRID_ROWS),
-        ShaderDefVal::UInt("TOTAL_W".into(), TOTAL_W),
-        ShaderDefVal::UInt("TOTAL_H".into(), TOTAL_H),
+        ShaderDefVal::UInt("TOTAL_W".into(), dims.total_w),
+        ShaderDefVal::UInt("TOTAL_H".into(), dims.total_h),
     ]
 }
 
@@ -72,14 +93,26 @@ struct GpuParams {
 }
 
 fn main() {
+    // Determine which image to use (first CLI arg, or default)
+    let image_name = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
+
+    // Read image dimensions from the actual file before building the app
+    let assets_dir = std::path::PathBuf::from("assets");
+    let image_path = assets_dir.join(&image_name);
+    let dims = ImageDims::from_image_file(&image_path);
+
     App::new()
         .insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(dims)
+        .insert_resource(TargetImageName(image_name))
         .add_plugins((
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: "Mona Lisa - Simulated Annealing with Triangles".into(),
-                        resolution: (TOTAL_W, TOTAL_H).into(),
+                        title: "Simulated Annealing with Triangles".into(),
+                        resolution: (dims.total_w, dims.total_h).into(),
                         present_mode: bevy::window::PresentMode::Immediate,
                         ..default()
                     }),
@@ -92,17 +125,22 @@ fn main() {
         .run();
 }
 
+#[derive(Resource, Clone)]
+struct TargetImageName(String);
+
 fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut buffers: ResMut<Assets<ShaderStorageBuffer>>,
     asset_server: Res<AssetServer>,
+    dims: Res<ImageDims>,
+    image_name: Res<TargetImageName>,
 ) {
-    let target_handle: Handle<Image> = asset_server.load("mona_lisa.png");
+    let target_handle: Handle<Image> = asset_server.load(image_name.0.clone());
 
     // Output texture: used as render target AND read by compute score shader
     let mut output_image =
-        Image::new_target_texture(TOTAL_W, TOTAL_H, TextureFormat::Rgba8UnormSrgb, None);
+        Image::new_target_texture(dims.total_w, dims.total_h, TextureFormat::Rgba8UnormSrgb, None);
     output_image.asset_usage = RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD;
     output_image.texture_descriptor.usage =
         TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
@@ -194,7 +232,7 @@ fn setup(
     // Display sprite
     commands.spawn((Sprite {
         image: output_handle.clone(),
-        custom_size: Some(Vec2::new(TOTAL_W as f32, TOTAL_H as f32)),
+        custom_size: Some(Vec2::new(dims.total_w as f32, dims.total_h as f32)),
         ..default()
     },));
     commands.spawn(Camera2d);
@@ -228,7 +266,7 @@ impl Default for AnnealStats {
     }
 }
 
-fn print_stats(mut stats: ResMut<AnnealStats>) {
+fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>) {
     if stats.last_print.elapsed().as_secs_f32() < 2.0 {
         return;
     }
@@ -242,7 +280,7 @@ fn print_stats(mut stats: ResMut<AnnealStats>) {
     let max = scores.iter().copied().max().unwrap_or(0);
     let avg = scores.iter().copied().map(|s| s as f64).sum::<f64>() / scores.len() as f64;
 
-    let pixels = (IMG_W * IMG_H) as f64;
+    let pixels = (dims.img_w * dims.img_h) as f64;
     let min_n = min as f64 / (pixels * 10000.0);
     let max_n = max as f64 / (pixels * 10000.0);
     let avg_n = avg / (pixels * 10000.0);
@@ -277,9 +315,15 @@ impl Plugin for AnnealPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AnnealStats>();
         app.add_plugins(ExtractResourcePlugin::<AnnealResources>::default());
+        app.add_plugins(ExtractResourcePlugin::<ImageDims>::default());
         app.add_systems(Update, print_stats);
 
+        // Insert ImageDims directly into the render world so it's available
+        // for RenderStartup (before the first extraction has run).
+        let dims = *app.world().resource::<ImageDims>();
+
         let render_app = app.sub_app_mut(RenderApp);
+        render_app.insert_resource(dims);
         render_app
             .add_systems(RenderStartup, init_pipelines)
             .add_systems(
@@ -314,6 +358,7 @@ fn init_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
+    dims: Res<ImageDims>,
 ) {
     // ---- Compute bind group layout ----
     // 0: params, 1: triangles (rw), 2: state (rw), 3: target_tex, 4: rendered_tex, 5: scores (rw), 6: prev_scores (rw)
@@ -334,7 +379,7 @@ fn init_pipelines(
     );
 
     let compute_shader = asset_server.load(COMPUTE_SHADER_PATH);
-    let defs = shader_defs();
+    let defs = shader_defs(&dims);
 
     let mutate_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("anneal_mutate".into()),
@@ -448,6 +493,7 @@ fn prepare_bind_groups(
     gpu_buffers: Res<RenderAssets<GpuShaderStorageBuffer>>,
     anneal_res: Res<AnnealResources>,
     existing: Option<Res<AnnealBindGroups>>,
+    dims: Res<ImageDims>,
 ) {
     let Some(output_gpu) = gpu_images.get(&anneal_res.output_image) else {
         return;
@@ -473,14 +519,14 @@ fn prepare_bind_groups(
         existing.params_buffer.clone()
     } else {
         let params = GpuParams {
-            img_w: IMG_W,
-            img_h: IMG_H,
+            img_w: dims.img_w,
+            img_h: dims.img_h,
             num_triangles: NUM_TRIANGLES,
             num_instances: NUM_INSTANCES,
             grid_cols: GRID_COLS,
             grid_rows: GRID_ROWS,
-            total_w: TOTAL_W,
-            total_h: TOTAL_H,
+            total_w: dims.total_w,
+            total_h: dims.total_h,
         };
         render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("anneal_params"),
@@ -626,8 +672,9 @@ impl render_graph::Node for AnnealNode {
             .get_render_pipeline(pipelines.triangle_pipeline)
             .unwrap();
 
-        let wg_x = (IMG_W + 7) / 8;
-        let wg_y = (IMG_H + 7) / 8;
+        let dims = world.resource::<ImageDims>();
+        let wg_x = (dims.img_w + 7) / 8;
+        let wg_y = (dims.img_h + 7) / 8;
         let total_vertices = NUM_INSTANCES * NUM_TRIANGLES * 3;
 
         for _ in 0..ITERS_PER_FRAME {

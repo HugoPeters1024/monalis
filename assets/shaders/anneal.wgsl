@@ -84,8 +84,8 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Mutation strength proportional to temperature
     let mutation_strength = 0.1 * temperature + 0.005;
 
-    // Pick mutation type: 0=vertex, 1=color, 2=alpha, 3=swap order
-    let mutation_type = rand_u32(&rng) % 4u;
+    // Pick mutation type: 0=vertex, 1=color, 2=alpha, 3=swap order, 4=randomize
+    let mutation_type = rand_u32(&rng) % 5u;
 
     // Store packed: (mutation_type << 16) | tri_idx
     state[s_off + 5u] = bitcast<f32>((mutation_type << 16u) | tri_idx);
@@ -123,9 +123,19 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Mutate color
             let channel = rand_u32(&rng) % 3u;
             triangles[t_off + 6u + channel] = clamp(triangles[t_off + 6u + channel] + (rand_f32(&rng) - 0.5) * mutation_strength * 2.0, 0.0, 1.0);
-        } else {
+        } else if mutation_type == 2u {
             // Mutate alpha
             triangles[t_off + 9u] = clamp(triangles[t_off + 9u] + (rand_f32(&rng) - 0.5) * mutation_strength, 0.02, 0.8);
+        } else {
+            // Randomize entire triangle
+            for (var v = 0u; v < 3u; v++) {
+                triangles[t_off + v * 2u] = rand_f32(&rng);
+                triangles[t_off + v * 2u + 1u] = rand_f32(&rng);
+            }
+            triangles[t_off + 6u] = rand_f32(&rng);
+            triangles[t_off + 7u] = rand_f32(&rng);
+            triangles[t_off + 8u] = rand_f32(&rng);
+            triangles[t_off + 9u] = rand_f32(&rng) * 0.78 + 0.02;
         }
     }
 
@@ -134,6 +144,14 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Reset score accumulator for this instance
     atomicStore(&scores[instance], 0u);
+}
+
+// Linear to sRGB conversion (for perceptual-space scoring)
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        return c * 12.92;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
 // ---- PASS 2 (after rasterization): Score by comparing rendered vs target ----
@@ -172,13 +190,15 @@ fn score(
 
             let rendered_color = textureLoad(rendered_tex, vec2<i32>(out_x, out_y), 0);
 
-            let dr = rendered_color.r - target_color.r;
-            let dg = rendered_color.g - target_color.g;
-            let db = rendered_color.b - target_color.b;
+            // textureLoad on sRGB textures returns linear values;
+            // convert both to sRGB for perceptually uniform comparison
+            let dr = linear_to_srgb(rendered_color.r) - linear_to_srgb(target_color.r);
+            let dg = linear_to_srgb(rendered_color.g) - linear_to_srgb(target_color.g);
+            let db = linear_to_srgb(rendered_color.b) - linear_to_srgb(target_color.b);
             let dr2 = dr * dr;
             let dg2 = dg * dg;
             let db2 = db * db;
-            // Perceptual weights (Rec. 601 luminance coefficients)
+            // Perceptual weights (Rec. 601 luminance coefficients), compared in sRGB space
             let pixel_error = 0.299 * dr2 * dr2 + 0.587 * dg2 * dg2 + 0.114 * db2 * db2;
 
             let error_int = u32(pixel_error * 10000.0);
@@ -227,7 +247,8 @@ fn decide(@builtin(global_invocation_id) gid: vec3<u32>) {
         accept = true;
     } else {
         let delta = f32(new_score) - f32(old_score);
-        let prob = exp(-delta / (temperature * 5000.0 + 1.0));
+        let effective_temp = max(temperature * 5000.0, 0.001);
+        let prob = exp(-delta / effective_temp);
         let r = rand_f32(&rng);
         if r < prob {
             accept = true;

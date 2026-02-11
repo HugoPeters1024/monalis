@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = "0.18.0"
+bevy = {version = "0.18.0", features = ["jpeg"]}
 bytemuck = { version = "1", features = ["derive"] }
+image = "0.25"
 rand = "0.8"
