@@ -108,7 +108,7 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
             triangles[t_off_b + i] = tmp;
         }
     } else {
-        // Save backup in state[s_off + 6..16]
+        // Save backup in state[s_off + 6..22]
         for (var i = 0u; i < FLOATS_PER_TRIANGLE; i++) {
             state[s_off + 6u + i] = triangles[t_off + i];
         }
@@ -120,22 +120,52 @@ fn mutate(@builtin(global_invocation_id) gid: vec3<u32>) {
             triangles[v_off + 0u] = clamp(triangles[v_off + 0u] + (rand_f32(&rng) - 0.5) * mutation_strength * 2.0, 0.0, 1.0);
             triangles[v_off + 1u] = clamp(triangles[v_off + 1u] + (rand_f32(&rng) - 0.5) * mutation_strength * 2.0, 0.0, 1.0);
         } else if mutation_type == 1u {
-            // Mutate color
-            let channel = rand_u32(&rng) % 3u;
-            triangles[t_off + 6u + channel] = clamp(triangles[t_off + 6u + channel] + (rand_f32(&rng) - 0.5) * mutation_strength * 2.0, 0.0, 1.0);
-        } else if mutation_type == 2u {
-            // Mutate alpha
-            triangles[t_off + 9u] = clamp(triangles[t_off + 9u] + (rand_f32(&rng) - 0.5) * mutation_strength, 0.02, 0.8);
-        } else {
-            // Randomize entire triangle
-            for (var v = 0u; v < 3u; v++) {
-                triangles[t_off + v * 2u] = rand_f32(&rng);
-                triangles[t_off + v * 2u + 1u] = rand_f32(&rng);
+            // Mutate one vertex's color: 50% palette sample, 50% random nudge
+            let vertex = rand_u32(&rng) % 3u;
+            let c_off = t_off + 6u + vertex * 3u;
+            let use_palette = (rand_u32(&rng) & 1u) == 0u;
+            if use_palette {
+                let sample_x = rand_u32(&rng) % IMG_W;
+                let sample_y = rand_u32(&rng) % IMG_H;
+                let sampled = textureLoad(target_tex, vec2<i32>(i32(sample_x), i32(sample_y)), 0);
+                let blend = mutation_strength * 2.0;
+                triangles[c_off + 0u] = clamp(mix(triangles[c_off + 0u], sampled.r, blend), 0.0, 1.0);
+                triangles[c_off + 1u] = clamp(mix(triangles[c_off + 1u], sampled.g, blend), 0.0, 1.0);
+                triangles[c_off + 2u] = clamp(mix(triangles[c_off + 2u], sampled.b, blend), 0.0, 1.0);
+            } else {
+                let channel = rand_u32(&rng) % 3u;
+                triangles[c_off + channel] = clamp(triangles[c_off + channel] + (rand_f32(&rng) - 0.5) * mutation_strength * 2.0, 0.0, 1.0);
             }
-            triangles[t_off + 6u] = rand_f32(&rng);
-            triangles[t_off + 7u] = rand_f32(&rng);
-            triangles[t_off + 8u] = rand_f32(&rng);
-            triangles[t_off + 9u] = rand_f32(&rng) * 0.78 + 0.02;
+        } else if mutation_type == 2u {
+            // Mutate alpha (shared across vertices)
+            triangles[t_off + 15u] = clamp(triangles[t_off + 15u] + (rand_f32(&rng) - 0.5) * mutation_strength, 0.02, 0.3);
+        } else {
+            // Randomize entire triangle: pick center + radius (biased small)
+            let cx = rand_f32(&rng);
+            let cy = rand_f32(&rng);
+            let radius = rand_f32(&rng) * rand_f32(&rng) * 0.5;
+            for (var v = 0u; v < 3u; v++) {
+                triangles[t_off + v * 2u] = clamp(cx + (rand_f32(&rng) - 0.5) * radius * 2.0, 0.0, 1.0);
+                triangles[t_off + v * 2u + 1u] = clamp(cy + (rand_f32(&rng) - 0.5) * radius * 2.0, 0.0, 1.0);
+            }
+            // Per-vertex colors: 50% palette sample, 50% fully random
+            for (var v = 0u; v < 3u; v++) {
+                let c_off = t_off + 6u + v * 3u;
+                let use_palette = (rand_u32(&rng) & 1u) == 0u;
+                if use_palette {
+                    let sample_x = rand_u32(&rng) % IMG_W;
+                    let sample_y = rand_u32(&rng) % IMG_H;
+                    let sampled = textureLoad(target_tex, vec2<i32>(i32(sample_x), i32(sample_y)), 0);
+                    triangles[c_off + 0u] = sampled.r;
+                    triangles[c_off + 1u] = sampled.g;
+                    triangles[c_off + 2u] = sampled.b;
+                } else {
+                    triangles[c_off + 0u] = rand_f32(&rng);
+                    triangles[c_off + 1u] = rand_f32(&rng);
+                    triangles[c_off + 2u] = rand_f32(&rng);
+                }
+            }
+            triangles[t_off + 15u] = rand_f32(&rng) * 0.28 + 0.02;
         }
     }
 

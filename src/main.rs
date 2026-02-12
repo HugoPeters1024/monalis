@@ -1,6 +1,7 @@
 use bevy::{
     asset::RenderAssetUsages,
     prelude::*,
+    winit::{UpdateMode, WinitSettings},
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
         extract_resource::{ExtractResource, ExtractResourcePlugin},
@@ -30,13 +31,17 @@ const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
 // Constants that don't depend on image size
 const NUM_TRIANGLES: u32 = 150;
-const FLOATS_PER_TRIANGLE: u32 = 10;
-const STATE_SIZE: u32 = 16;
+const FLOATS_PER_TRIANGLE: u32 = 16;
+const STATE_SIZE: u32 = 22;
 const GRID_COLS: u32 = 6;
 const GRID_ROWS: u32 = 4;
 const NUM_INSTANCES: u32 = GRID_COLS * GRID_ROWS;
-const ITERS_PER_FRAME: u32 = 50;
+const INITIAL_ITERS_PER_FRAME: u32 = 50;
+const TARGET_FPS: f64 = 30.0;
 const MAX_ITERATIONS: u32 = 1_000_000;
+
+#[derive(Resource, Clone, Copy, ExtractResource)]
+struct ItersPerFrame(u32);
 
 const DEFAULT_IMAGE: &str = "mona_lisa.png";
 
@@ -104,9 +109,14 @@ fn main() {
     let dims = ImageDims::from_image_file(&image_path);
 
     App::new()
+        .insert_resource(WinitSettings {
+            focused_mode: UpdateMode::Continuous,
+            unfocused_mode: UpdateMode::Continuous,
+        })
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(dims)
         .insert_resource(TargetImageName(image_name))
+        .insert_resource(ItersPerFrame(INITIAL_ITERS_PER_FRAME))
         .add_plugins((
             DefaultPlugins
                 .set(WindowPlugin {
@@ -154,14 +164,24 @@ fn setup(
     for i in 0..NUM_INSTANCES {
         for t in 0..NUM_TRIANGLES {
             let off = ((i * NUM_TRIANGLES + t) * FLOATS_PER_TRIANGLE) as usize;
+            // Pick a random center and radius (squared random biases toward smaller triangles)
+            let cx: f32 = rng.r#gen();
+            let cy: f32 = rng.r#gen();
+            let r: f32 = rng.r#gen::<f32>() * rng.r#gen::<f32>() * 0.5;
             for v in 0..3 {
-                triangle_data[off + (v as usize) * 2] = rng.r#gen::<f32>();
-                triangle_data[off + (v as usize) * 2 + 1] = rng.r#gen::<f32>();
+                triangle_data[off + (v as usize) * 2] =
+                    (cx + (rng.r#gen::<f32>() - 0.5) * r * 2.0).clamp(0.0, 1.0);
+                triangle_data[off + (v as usize) * 2 + 1] =
+                    (cy + (rng.r#gen::<f32>() - 0.5) * r * 2.0).clamp(0.0, 1.0);
             }
-            triangle_data[off + 6] = rng.r#gen::<f32>();
-            triangle_data[off + 7] = rng.r#gen::<f32>();
-            triangle_data[off + 8] = rng.r#gen::<f32>();
-            triangle_data[off + 9] = 0.01;
+            // Per-vertex RGB colors
+            for v in 0..3 {
+                triangle_data[off + 6 + (v as usize) * 3] = rng.r#gen::<f32>();
+                triangle_data[off + 6 + (v as usize) * 3 + 1] = rng.r#gen::<f32>();
+                triangle_data[off + 6 + (v as usize) * 3 + 2] = rng.r#gen::<f32>();
+            }
+            // Shared alpha
+            triangle_data[off + 15] = 0.02;
         }
     }
 
@@ -254,19 +274,48 @@ struct AnnealStats {
     latest_scores: Vec<u32>,
     latest_iterations: Vec<u32>,
     last_print: Instant,
+    frame_count: u64,
+    last_fps_tick: Instant,
+    avg_fps: f64,
 }
 
 impl Default for AnnealStats {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             latest_scores: vec![],
             latest_iterations: vec![],
-            last_print: Instant::now(),
+            last_print: now,
+            frame_count: 0,
+            last_fps_tick: now,
+            avg_fps: 0.0,
         }
     }
 }
 
-fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>) {
+fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>, mut iters: ResMut<ItersPerFrame>) {
+    // Update FPS every frame
+    stats.frame_count += 1;
+    let fps_elapsed = stats.last_fps_tick.elapsed().as_secs_f64();
+    if fps_elapsed >= 0.5 {
+        let instant_fps = stats.frame_count as f64 / fps_elapsed;
+        // Exponential moving average (smoothing factor 0.3)
+        if stats.avg_fps == 0.0 {
+            stats.avg_fps = instant_fps;
+        } else {
+            stats.avg_fps = 0.3 * instant_fps + 0.7 * stats.avg_fps;
+        }
+        stats.frame_count = 0;
+        stats.last_fps_tick = Instant::now();
+
+        // Adaptive iters_per_frame: scale proportionally to hit TARGET_FPS
+        if stats.avg_fps > 0.0 {
+            let ratio = stats.avg_fps / TARGET_FPS;
+            let new_iters = (iters.0 as f64 * ratio).round() as u32;
+            iters.0 = new_iters.clamp(1, 10_000);
+        }
+    }
+
     if stats.last_print.elapsed().as_secs_f32() < 2.0 {
         return;
     }
@@ -286,10 +335,11 @@ fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>) {
     let avg_n = avg / (pixels * 10000.0);
 
     let iter_max = stats.latest_iterations.iter().copied().max().unwrap_or(0);
+    let iters_per_sec = stats.avg_fps * iters.0 as f64;
 
     println!(
-        "iter: {}/{} best: {:.8}  worst: {:.8}  avg: {:.8}",
-        iter_max, MAX_ITERATIONS, min_n, max_n, avg_n
+        "iter: {}/{} best: {:.8}  worst: {:.8}  avg: {:.8}  fps: {:.1}  iters/s: {:.0}  batch: {}",
+        iter_max, MAX_ITERATIONS, min_n, max_n, avg_n, stats.avg_fps, iters_per_sec, iters.0
     );
     use std::io::Write;
     std::io::stdout().flush().ok();
@@ -316,6 +366,7 @@ impl Plugin for AnnealPlugin {
         app.init_resource::<AnnealStats>();
         app.add_plugins(ExtractResourcePlugin::<AnnealResources>::default());
         app.add_plugins(ExtractResourcePlugin::<ImageDims>::default());
+        app.add_plugins(ExtractResourcePlugin::<ItersPerFrame>::default());
         app.add_systems(Update, print_stats);
 
         // Insert ImageDims directly into the render world so it's available
@@ -673,11 +724,14 @@ impl render_graph::Node for AnnealNode {
             .unwrap();
 
         let dims = world.resource::<ImageDims>();
+        let iters_per_frame = world
+            .get_resource::<ItersPerFrame>()
+            .map_or(INITIAL_ITERS_PER_FRAME, |r| r.0);
         let wg_x = (dims.img_w + 7) / 8;
         let wg_y = (dims.img_h + 7) / 8;
         let total_vertices = NUM_INSTANCES * NUM_TRIANGLES * 3;
 
-        for _ in 0..ITERS_PER_FRAME {
+        for _ in 0..iters_per_frame {
             // 1. Mutate (compute)
             {
                 let mut pass =

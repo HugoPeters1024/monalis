@@ -38,11 +38,12 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let vx = triangles[off + vert_in_tri * 2u + 0u];
     let vy = triangles[off + vert_in_tri * 2u + 1u];
 
-    // Read color (same for all 3 vertices of this triangle)
-    let r = triangles[off + 6u];
-    let g = triangles[off + 7u];
-    let b = triangles[off + 8u];
-    let a = triangles[off + 9u];
+    // Read per-vertex color: v0 RGB at [6..8], v1 RGB at [9..11], v2 RGB at [12..14], shared alpha at [15]
+    let c_off = off + 6u + vert_in_tri * 3u;
+    let r = triangles[c_off + 0u];
+    let g = triangles[c_off + 1u];
+    let b = triangles[c_off + 2u];
+    let a = triangles[off + 15u];
 
     // Compute grid cell position
     let grid_col = instance % params.grid_cols;
