@@ -30,7 +30,7 @@ const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
 const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
 // Constants that don't depend on image size
-const NUM_TRIANGLES: u32 = 150;
+const NUM_TRIANGLES: u32 = 200;
 const FLOATS_PER_TRIANGLE: u32 = 16;
 const STATE_SIZE: u32 = 22;
 const GRID_COLS: u32 = 6;
@@ -731,9 +731,21 @@ impl render_graph::Node for AnnealNode {
         let wg_y = (dims.img_h + 7) / 8;
         let total_vertices = NUM_INSTANCES * NUM_TRIANGLES * 3;
 
-        for _ in 0..iters_per_frame {
-            // 1. Mutate (compute)
-            {
+        // Fused loop: we merge adjacent compute passes across iteration
+        // boundaries to minimize pass transitions.
+        //
+        // Iteration structure:
+        //   1. compute: mutate (first iter only, or fused with previous score+decide)
+        //   2. render: rasterize all triangles
+        //   3. compute: score + decide + mutate(next iter)
+        //
+        // This gives 2 pass transitions per iteration instead of 4.
+
+        for i in 0..iters_per_frame {
+            // Compute pass: mutate for this iteration
+            // (For i==0 this is standalone; for i>0 it was already dispatched
+            //  in the fused score+decide+mutate pass of the previous iteration)
+            if i == 0 {
                 let mut pass =
                     render_context
                         .command_encoder()
@@ -746,7 +758,7 @@ impl render_graph::Node for AnnealNode {
                 pass.dispatch_workgroups(NUM_INSTANCES, 1, 1);
             }
 
-            // 2. Render triangles (render pass into output texture)
+            // Render pass: rasterize all triangles
             {
                 let mut pass =
                     render_context
@@ -767,32 +779,30 @@ impl render_graph::Node for AnnealNode {
                 pass.draw(0..total_vertices, 0..1);
             }
 
-            // 3. Score (compute - compare rendered vs target, dispatched per-instance via z)
+            // Fused compute pass: score + decide (+ mutate for next iteration)
             {
                 let mut pass =
                     render_context
                         .command_encoder()
                         .begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("anneal_score"),
+                            label: Some("anneal_score_decide"),
                             ..default()
                         });
                 pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
+
+                // Score
                 pass.set_pipeline(score_pl);
                 pass.dispatch_workgroups(wg_x, wg_y, NUM_INSTANCES);
-            }
 
-            // 4. Decide (compute - accept/reject)
-            {
-                let mut pass =
-                    render_context
-                        .command_encoder()
-                        .begin_compute_pass(&ComputePassDescriptor {
-                            label: Some("anneal_decide"),
-                            ..default()
-                        });
-                pass.set_bind_group(0, &bind_groups.compute_bind_group, &[]);
+                // Decide
                 pass.set_pipeline(decide_pl);
                 pass.dispatch_workgroups(NUM_INSTANCES, 1, 1);
+
+                // Mutate for next iteration (skip on last iteration)
+                if i + 1 < iters_per_frame {
+                    pass.set_pipeline(mutate_pl);
+                    pass.dispatch_workgroups(NUM_INSTANCES, 1, 1);
+                }
             }
         }
 
