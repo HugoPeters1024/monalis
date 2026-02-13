@@ -24,24 +24,41 @@ use bevy::shader::ShaderDefVal;
 use bytemuck::{Pod, Zeroable};
 use rand::Rng as _;
 use std::borrow::Cow;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 const COMPUTE_SHADER_PATH: &str = "shaders/anneal.wgsl";
 const TRIANGLE_SHADER_PATH: &str = "shaders/triangles.wgsl";
 
 // Constants that don't depend on image size
-const NUM_TRIANGLES: u32 = 200;
+const DEFAULT_NUM_TRIANGLES: u32 = 100;
 const FLOATS_PER_TRIANGLE: u32 = 16;
 const STATE_SIZE: u32 = 22;
 const GRID_COLS: u32 = 6;
 const GRID_ROWS: u32 = 4;
 const NUM_INSTANCES: u32 = GRID_COLS * GRID_ROWS;
 const INITIAL_ITERS_PER_FRAME: u32 = 50;
-const TARGET_FPS: f64 = 30.0;
-const MAX_ITERATIONS: u32 = 1_000_000;
+const TARGET_FPS: f64 = 25.0;
+const DEFAULT_MAX_ITERATIONS: u32 = 1_000_000;
+const MAX_IMAGE_DIM: u32 = 192;
+const PROGRESS_BAR_HEIGHT: f32 = 16.0;
+
+#[derive(Resource, Clone, Copy, ExtractResource)]
+struct MaxIterations(u32);
+
+#[derive(Resource, Clone, Copy, ExtractResource)]
+struct NumTriangles(u32);
 
 #[derive(Resource, Clone, Copy, ExtractResource)]
 struct ItersPerFrame(u32);
+
+/// CPU-side iteration counter — incremented by iters_per_frame each frame.
+#[derive(Resource, Default)]
+struct IterationCount(u64);
 
 const DEFAULT_IMAGE: &str = "mona_lisa.png";
 
@@ -55,27 +72,22 @@ struct ImageDims {
 }
 
 impl ImageDims {
-    fn from_image_file(path: &std::path::Path) -> Self {
-        let img = image::open(path).unwrap_or_else(|e| {
-            panic!("Failed to open target image {}: {e}", path.display());
-        });
-        let img_w = img.width();
-        let img_h = img.height();
+    fn from_size(img_w: u32, img_h: u32) -> Self {
         let total_w = img_w * GRID_COLS;
         let total_h = img_h * GRID_ROWS;
-        println!("Target image: {}x{} -> grid {}x{}", img_w, img_h, total_w, total_h);
+        info!("Target image: {}x{} -> grid {}x{}", img_w, img_h, total_w, total_h);
         Self { img_w, img_h, total_w, total_h }
     }
 }
 
-fn shader_defs(dims: &ImageDims) -> Vec<ShaderDefVal> {
+fn shader_defs(dims: &ImageDims, max_iters: u32, num_triangles: u32) -> Vec<ShaderDefVal> {
     vec![
-        ShaderDefVal::UInt("NUM_TRIANGLES".into(), NUM_TRIANGLES),
+        ShaderDefVal::UInt("NUM_TRIANGLES".into(), num_triangles),
         ShaderDefVal::UInt("FLOATS_PER_TRIANGLE".into(), FLOATS_PER_TRIANGLE),
         ShaderDefVal::UInt("STATE_SIZE".into(), STATE_SIZE),
         ShaderDefVal::UInt("IMG_W".into(), dims.img_w),
         ShaderDefVal::UInt("IMG_H".into(), dims.img_h),
-        ShaderDefVal::UInt("MAX_ITERATIONS".into(), MAX_ITERATIONS),
+        ShaderDefVal::UInt("MAX_ITERATIONS".into(), max_iters),
         ShaderDefVal::UInt("NUM_INSTANCES".into(), NUM_INSTANCES),
         ShaderDefVal::UInt("GRID_COLS".into(), GRID_COLS),
         ShaderDefVal::UInt("GRID_ROWS".into(), GRID_ROWS),
@@ -97,16 +109,51 @@ struct GpuParams {
     total_h: u32,
 }
 
-fn main() {
-    // Determine which image to use (first CLI arg, or default)
-    let image_name = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
+/// Decodes raw image bytes and downscales so neither dimension exceeds MAX_IMAGE_DIM.
+fn decode_and_downscale(raw: &[u8]) -> image::DynamicImage {
+    let img = image::load_from_memory(raw)
+        .unwrap_or_else(|e| panic!("Failed to decode target image: {e}"));
+    let w = img.width();
+    let h = img.height();
+    if w <= MAX_IMAGE_DIM && h <= MAX_IMAGE_DIM {
+        return img;
+    }
+    let scale = (MAX_IMAGE_DIM as f64 / w as f64).min(MAX_IMAGE_DIM as f64 / h as f64);
+    let new_w = (w as f64 * scale).round() as u32;
+    let new_h = (h as f64 * scale).round() as u32;
+    info!("Downscaling image from {}x{} to {}x{}", w, h, new_w, new_h);
+    img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
+}
 
-    // Read image dimensions from the actual file before building the app
-    let assets_dir = std::path::PathBuf::from("assets");
-    let image_path = assets_dir.join(&image_name);
-    let dims = ImageDims::from_image_file(&image_path);
+/// Holds the processed (decoded + downscaled) RGBA image chosen by the user.
+#[derive(Resource, Clone)]
+#[allow(dead_code)]
+struct ChosenImage {
+    /// RGBA8 pixel data
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    /// Original file name for display/debugging
+    name: String,
+}
+
+impl ChosenImage {
+    fn from_raw_bytes(raw: &[u8], name: String) -> Self {
+        let img = decode_and_downscale(raw);
+        let rgba_img = img.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        Self {
+            rgba: rgba_img.into_raw(),
+            width: w,
+            height: h,
+            name,
+        }
+    }
+}
+
+/// Starts the Bevy app once we have the processed image.
+fn run_app(chosen: ChosenImage, max_iterations: u32, num_triangles: u32) {
+    let dims = ImageDims::from_size(chosen.width, chosen.height);
 
     App::new()
         .insert_resource(WinitSettings {
@@ -115,15 +162,19 @@ fn main() {
         })
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(dims)
-        .insert_resource(TargetImageName(image_name))
+        .insert_resource(chosen)
+        .insert_resource(MaxIterations(max_iterations))
+        .insert_resource(NumTriangles(num_triangles))
         .insert_resource(ItersPerFrame(INITIAL_ITERS_PER_FRAME))
         .add_plugins((
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Simulated Annealing with Triangles".into(),
-                        resolution: (dims.total_w, dims.total_h).into(),
-                        present_mode: bevy::window::PresentMode::Immediate,
+                        resolution: (dims.total_w, dims.total_h + PROGRESS_BAR_HEIGHT as u32).into(),
+                        present_mode: bevy::window::PresentMode::AutoNoVsync,
+                        canvas: Some("#monalis-canvas".to_string()),
+                        fit_canvas_to_parent: true,
                         ..default()
                     }),
                     ..default()
@@ -135,18 +186,162 @@ fn main() {
         .run();
 }
 
-#[derive(Resource, Clone)]
-struct TargetImageName(String);
+// ---- Native entry point ----
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    // Check CLI args first
+    let image_arg = std::env::args().nth(1);
+
+    let chosen = if let Some(ref name) = image_arg {
+        // User provided an image path as CLI argument
+        let path = std::path::PathBuf::from("assets").join(name);
+        if path.exists() {
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                panic!("Failed to read {}: {e}", path.display());
+            });
+            ChosenImage::from_raw_bytes(&bytes, name.clone())
+        } else {
+            // Try as an absolute/relative path
+            let bytes = std::fs::read(name).unwrap_or_else(|e| {
+                panic!("Failed to read {name}: {e}");
+            });
+            let file_name = std::path::Path::new(name)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            ChosenImage::from_raw_bytes(&bytes, file_name)
+        }
+    } else {
+        // No CLI arg: show file picker, fall back to default
+        match pick_image_native() {
+            Some(chosen) => chosen,
+            None => {
+                // User cancelled or no file picked — use default
+                let path = std::path::PathBuf::from("assets").join(DEFAULT_IMAGE);
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                    panic!("Failed to read default image {}: {e}", path.display());
+                });
+                ChosenImage::from_raw_bytes(&bytes, DEFAULT_IMAGE.to_string())
+            }
+        }
+    };
+
+    let max_iterations = prompt_u32_native("Max iterations", DEFAULT_MAX_ITERATIONS);
+    let num_triangles = prompt_u32_native("Number of triangles", DEFAULT_NUM_TRIANGLES);
+    run_app(chosen, max_iterations, num_triangles);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prompt_u32_native(label: &str, default: u32) -> u32 {
+    use std::io::Write;
+    print!("{label} [{default}]: ");
+    std::io::stdout().flush().ok();
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).ok();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        default
+    } else {
+        trimmed.replace(['_', ',', '.'], "").parse::<u32>().unwrap_or_else(|_| {
+            eprintln!("Invalid number, using default ({default})");
+            default
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_image_native() -> Option<ChosenImage> {
+    let file = rfd::FileDialog::new()
+        .set_title("Choose a target image")
+        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+        .pick_file()?;
+
+    let bytes = std::fs::read(&file).unwrap_or_else(|e| {
+        panic!("Failed to read {}: {e}", file.display());
+    });
+    let name = file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    Some(ChosenImage::from_raw_bytes(&bytes, name))
+}
+
+// ---- WASM entry point ----
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    // On wasm we need async for the file picker.
+    // We spawn the async picker; when it resolves we start the Bevy app.
+    wasm_bindgen_futures::spawn_local(async {
+        let chosen = pick_image_web().await;
+        let max_iterations = prompt_u32_web("Max iterations:", DEFAULT_MAX_ITERATIONS);
+        let num_triangles = prompt_u32_web("Number of triangles:", DEFAULT_NUM_TRIANGLES);
+        run_app(chosen, max_iterations, num_triangles);
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prompt_u32_web(message: &str, default: u32) -> u32 {
+    let window = web_sys::window().expect("no global window");
+    let default_str = default.to_string();
+    let result = window
+        .prompt_with_message_and_default(message, &default_str)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let trimmed = result.trim().replace(['_', ',', '.'], "");
+    if trimmed.is_empty() {
+        default
+    } else {
+        trimmed.parse::<u32>().unwrap_or(default)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn pick_image_web() -> ChosenImage {
+    use rfd::AsyncFileDialog;
+
+    let file = AsyncFileDialog::new()
+        .set_title("Choose a target image")
+        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+        .pick_file()
+        .await;
+
+    match file {
+        Some(handle) => {
+            let name = handle.file_name();
+            let bytes = handle.read().await;
+            ChosenImage::from_raw_bytes(&bytes, name)
+        }
+        None => {
+            // No file picked — use embedded default
+            let bytes = include_bytes!("../assets/mona_lisa.png");
+            ChosenImage::from_raw_bytes(bytes, DEFAULT_IMAGE.to_string())
+        }
+    }
+}
 
 fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut buffers: ResMut<Assets<ShaderStorageBuffer>>,
-    asset_server: Res<AssetServer>,
     dims: Res<ImageDims>,
-    image_name: Res<TargetImageName>,
+    chosen: Res<ChosenImage>,
+    num_tris: Res<NumTriangles>,
 ) {
-    let target_handle: Handle<Image> = asset_server.load(image_name.0.clone());
+    let num_triangles = num_tris.0;
+    // Build the target texture from the already-decoded & downscaled RGBA data
+    let mut target_image = Image::new(
+        Extent3d { width: chosen.width, height: chosen.height, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        chosen.rgba.clone(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    target_image.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    let target_handle = images.add(target_image);
 
     // Output texture: used as render target AND read by compute score shader
     let mut output_image =
@@ -158,12 +353,12 @@ fn setup(
 
     // Initialize triangle data
     let mut rng = rand::thread_rng();
-    let total_triangle_floats = (NUM_INSTANCES * NUM_TRIANGLES * FLOATS_PER_TRIANGLE) as usize;
+    let total_triangle_floats = (NUM_INSTANCES * num_triangles * FLOATS_PER_TRIANGLE) as usize;
     let mut triangle_data = vec![0.0f32; total_triangle_floats];
 
     for i in 0..NUM_INSTANCES {
-        for t in 0..NUM_TRIANGLES {
-            let off = ((i * NUM_TRIANGLES + t) * FLOATS_PER_TRIANGLE) as usize;
+        for t in 0..num_triangles {
+            let off = ((i * num_triangles + t) * FLOATS_PER_TRIANGLE) as usize;
             // Pick a random center and radius (squared random biases toward smaller triangles)
             let cx: f32 = rng.r#gen();
             let cy: f32 = rng.r#gen();
@@ -230,32 +425,36 @@ fn setup(
             },
         );
 
-    // Readback for state (iteration counts)
-    commands
-        .spawn(Readback::buffer(state_handle.clone()))
-        .observe(
-            |event: On<ReadbackComplete>, mut stats: ResMut<AnnealStats>| {
-                let data: Vec<f32> = event.to_shader_type();
-                let mut iters = Vec::with_capacity(NUM_INSTANCES as usize);
-                for i in 0..NUM_INSTANCES as usize {
-                    let off = i * STATE_SIZE as usize;
-                    if off + 1 < data.len() {
-                        iters.push(f32::to_bits(data[off + 1]));
-                    }
-                }
-                if iters.len() == NUM_INSTANCES as usize {
-                    stats.latest_iterations = iters;
-                }
-            },
-        );
-
-    // Display sprite
-    commands.spawn((Sprite {
-        image: output_handle.clone(),
-        custom_size: Some(Vec2::new(dims.total_w as f32, dims.total_h as f32)),
-        ..default()
-    },));
+    // Display sprite — offset up by half the progress bar height so the bar fits below
+    commands.spawn((
+        Sprite {
+            image: output_handle.clone(),
+            custom_size: Some(Vec2::new(dims.total_w as f32, dims.total_h as f32)),
+            ..default()
+        },
+        Transform::from_translation(Vec3::new(0.0, PROGRESS_BAR_HEIGHT / 2.0, 0.0)),
+    ));
     commands.spawn(Camera2d);
+
+    // Progress bar UI
+    commands.spawn(Node {
+        position_type: PositionType::Absolute,
+        bottom: Val::Px(0.0),
+        left: Val::Px(0.0),
+        width: Val::Percent(100.0),
+        height: Val::Px(PROGRESS_BAR_HEIGHT),
+        ..default()
+    }).with_children(|parent| {
+        parent.spawn((
+            Node {
+                width: Val::Percent(0.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.2, 0.7, 0.3)),
+            ProgressBar,
+        ));
+    });
 
     commands.insert_resource(AnnealResources {
         output_image: output_handle,
@@ -267,12 +466,27 @@ fn setup(
     });
 }
 
+// ---- Progress Bar ----
+
+#[derive(Component)]
+struct ProgressBar;
+
+fn update_progress_bar(
+    iter_count: Res<IterationCount>,
+    max_iters: Res<MaxIterations>,
+    mut query: Query<&mut Node, With<ProgressBar>>,
+) {
+    let progress = (iter_count.0 as f64 / max_iters.0 as f64).min(1.0);
+    for mut node in &mut query {
+        node.width = Val::Percent(progress as f32 * 100.0);
+    }
+}
+
 // ---- Stats ----
 
 #[derive(Resource)]
 struct AnnealStats {
     latest_scores: Vec<u32>,
-    latest_iterations: Vec<u32>,
     last_print: Instant,
     frame_count: u64,
     last_fps_tick: Instant,
@@ -284,7 +498,6 @@ impl Default for AnnealStats {
         let now = Instant::now();
         Self {
             latest_scores: vec![],
-            latest_iterations: vec![],
             last_print: now,
             frame_count: 0,
             last_fps_tick: now,
@@ -293,7 +506,16 @@ impl Default for AnnealStats {
     }
 }
 
-fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>, mut iters: ResMut<ItersPerFrame>) {
+fn print_stats(
+    mut stats: ResMut<AnnealStats>,
+    dims: Res<ImageDims>,
+    mut iters: ResMut<ItersPerFrame>,
+    max_iters: Res<MaxIterations>,
+    mut iter_count: ResMut<IterationCount>,
+) {
+    // Advance the CPU-side iteration counter
+    iter_count.0 += iters.0 as u64;
+
     // Update FPS every frame
     stats.frame_count += 1;
     let fps_elapsed = stats.last_fps_tick.elapsed().as_secs_f64();
@@ -311,15 +533,27 @@ fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>, mut iters: 
         // Adaptive iters_per_frame: scale proportionally to hit TARGET_FPS
         if stats.avg_fps > 0.0 {
             let ratio = stats.avg_fps / TARGET_FPS;
-            let new_iters = (iters.0 as f64 * ratio).round() as u32;
+            // Blend toward the target slowly to avoid large jumps
+            let target_iters = iters.0 as f64 * ratio;
+            let new_iters = (0.1 * target_iters + 0.9 * iters.0 as f64).round() as u32;
             iters.0 = new_iters.clamp(1, 10_000);
         }
+    }
+
+    // Check if we've reached the target iteration count
+    if iter_count.0 >= max_iters.0 as u64 {
+        if iters.0 != 0 {
+            iter_count.0 = max_iters.0 as u64; // clamp
+            info!("Reached {} iterations — stopping.", max_iters.0);
+            iters.0 = 0;
+        }
+        return;
     }
 
     if stats.last_print.elapsed().as_secs_f32() < 2.0 {
         return;
     }
-    if stats.latest_scores.is_empty() || stats.latest_iterations.is_empty() {
+    if stats.latest_scores.is_empty() {
         return;
     }
     stats.last_print = Instant::now();
@@ -334,15 +568,12 @@ fn print_stats(mut stats: ResMut<AnnealStats>, dims: Res<ImageDims>, mut iters: 
     let max_n = max as f64 / (pixels * 10000.0);
     let avg_n = avg / (pixels * 10000.0);
 
-    let iter_max = stats.latest_iterations.iter().copied().max().unwrap_or(0);
     let iters_per_sec = stats.avg_fps * iters.0 as f64;
 
-    println!(
+    info!(
         "iter: {}/{} best: {:.8}  worst: {:.8}  avg: {:.8}  fps: {:.1}  iters/s: {:.0}  batch: {}",
-        iter_max, MAX_ITERATIONS, min_n, max_n, avg_n, stats.avg_fps, iters_per_sec, iters.0
+        iter_count.0, max_iters.0, min_n, max_n, avg_n, stats.avg_fps, iters_per_sec, iters.0
     );
-    use std::io::Write;
-    std::io::stdout().flush().ok();
 }
 
 // ---- Resources ----
@@ -364,17 +595,24 @@ struct AnnealPlugin;
 impl Plugin for AnnealPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AnnealStats>();
+        app.init_resource::<IterationCount>();
         app.add_plugins(ExtractResourcePlugin::<AnnealResources>::default());
         app.add_plugins(ExtractResourcePlugin::<ImageDims>::default());
         app.add_plugins(ExtractResourcePlugin::<ItersPerFrame>::default());
-        app.add_systems(Update, print_stats);
+        app.add_plugins(ExtractResourcePlugin::<MaxIterations>::default());
+        app.add_plugins(ExtractResourcePlugin::<NumTriangles>::default());
+        app.add_systems(Update, (print_stats, update_progress_bar));
 
-        // Insert ImageDims directly into the render world so it's available
+        // Insert resources directly into the render world so they're available
         // for RenderStartup (before the first extraction has run).
         let dims = *app.world().resource::<ImageDims>();
+        let max_iters = *app.world().resource::<MaxIterations>();
+        let num_tris = *app.world().resource::<NumTriangles>();
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app.insert_resource(dims);
+        render_app.insert_resource(max_iters);
+        render_app.insert_resource(num_tris);
         render_app
             .add_systems(RenderStartup, init_pipelines)
             .add_systems(
@@ -410,6 +648,8 @@ fn init_pipelines(
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
     dims: Res<ImageDims>,
+    max_iters: Res<MaxIterations>,
+    num_tris: Res<NumTriangles>,
 ) {
     // ---- Compute bind group layout ----
     // 0: params, 1: triangles (rw), 2: state (rw), 3: target_tex, 4: rendered_tex, 5: scores (rw), 6: prev_scores (rw)
@@ -430,7 +670,7 @@ fn init_pipelines(
     );
 
     let compute_shader = asset_server.load(COMPUTE_SHADER_PATH);
-    let defs = shader_defs(&dims);
+    let defs = shader_defs(&dims, max_iters.0, num_tris.0);
 
     let mutate_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("anneal_mutate".into()),
@@ -540,6 +780,7 @@ fn prepare_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
     _render_queue: Res<RenderQueue>,
+    num_tris: Res<NumTriangles>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     gpu_buffers: Res<RenderAssets<GpuShaderStorageBuffer>>,
     anneal_res: Res<AnnealResources>,
@@ -572,7 +813,7 @@ fn prepare_bind_groups(
         let params = GpuParams {
             img_w: dims.img_w,
             img_h: dims.img_h,
-            num_triangles: NUM_TRIANGLES,
+            num_triangles: num_tris.0,
             num_instances: NUM_INSTANCES,
             grid_cols: GRID_COLS,
             grid_rows: GRID_ROWS,
@@ -724,12 +965,18 @@ impl render_graph::Node for AnnealNode {
             .unwrap();
 
         let dims = world.resource::<ImageDims>();
+        let num_triangles = world.resource::<NumTriangles>().0;
         let iters_per_frame = world
             .get_resource::<ItersPerFrame>()
             .map_or(INITIAL_ITERS_PER_FRAME, |r| r.0);
+
+        if iters_per_frame == 0 {
+            return Ok(());
+        }
+
         let wg_x = (dims.img_w + 7) / 8;
         let wg_y = (dims.img_h + 7) / 8;
-        let total_vertices = NUM_INSTANCES * NUM_TRIANGLES * 3;
+        let total_vertices = NUM_INSTANCES * num_triangles * 3;
 
         // Fused loop: we merge adjacent compute passes across iteration
         // boundaries to minimize pass transitions.
