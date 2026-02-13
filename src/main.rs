@@ -62,6 +62,11 @@ struct IterationCount(u64);
 
 const DEFAULT_IMAGE: &str = "mona_lisa.png";
 
+const BUILTIN_IMAGES: &[(&str, &str)] = &[
+    ("Mona Lisa", "mona_lisa.png"),
+    ("Girl with a Pearl Earring", "pearl.png"),
+];
+
 /// Image dimensions derived at startup from the actual target image.
 #[derive(Resource, Clone, Copy, ExtractResource)]
 struct ImageDims {
@@ -189,6 +194,8 @@ fn run_app(chosen: ChosenImage, max_iterations: u32, num_triangles: u32) {
 // ---- Native entry point ----
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    use std::io::Write;
+
     // Check CLI args first
     let image_arg = std::env::args().nth(1);
 
@@ -213,16 +220,44 @@ fn main() {
             ChosenImage::from_raw_bytes(&bytes, file_name)
         }
     } else {
-        // No CLI arg: show file picker, fall back to default
-        match pick_image_native() {
-            Some(chosen) => chosen,
-            None => {
-                // User cancelled or no file picked — use default
-                let path = std::path::PathBuf::from("assets").join(DEFAULT_IMAGE);
-                let bytes = std::fs::read(&path).unwrap_or_else(|e| {
-                    panic!("Failed to read default image {}: {e}", path.display());
-                });
-                ChosenImage::from_raw_bytes(&bytes, DEFAULT_IMAGE.to_string())
+        // Show a menu of built-in images + custom file picker
+        println!("Choose an image:");
+        for (i, (label, _)) in BUILTIN_IMAGES.iter().enumerate() {
+            println!("  {}) {label}", i + 1);
+        }
+        println!("  {}) Pick a custom file...", BUILTIN_IMAGES.len() + 1);
+        print!("Choice [1]: ");
+        std::io::stdout().flush().ok();
+
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).ok();
+        let trimmed = input.trim();
+        let choice: usize = if trimmed.is_empty() {
+            1
+        } else {
+            trimmed.parse().unwrap_or(1)
+        };
+
+        if choice >= 1 && choice <= BUILTIN_IMAGES.len() {
+            let (label, filename) = BUILTIN_IMAGES[choice - 1];
+            let path = std::path::PathBuf::from("assets").join(filename);
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                panic!("Failed to read {}: {e}", path.display());
+            });
+            println!("Using: {label}");
+            ChosenImage::from_raw_bytes(&bytes, filename.to_string())
+        } else {
+            // Custom file picker
+            match pick_image_native() {
+                Some(chosen) => chosen,
+                None => {
+                    println!("No file picked, using default (Mona Lisa).");
+                    let path = std::path::PathBuf::from("assets").join(DEFAULT_IMAGE);
+                    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                        panic!("Failed to read default image {}: {e}", path.display());
+                    });
+                    ChosenImage::from_raw_bytes(&bytes, DEFAULT_IMAGE.to_string())
+                }
             }
         }
     };
@@ -300,24 +335,50 @@ fn prompt_u32_web(message: &str, default: u32) -> u32 {
 
 #[cfg(target_arch = "wasm32")]
 async fn pick_image_web() -> ChosenImage {
-    use rfd::AsyncFileDialog;
+    let window = web_sys::window().expect("no global window");
 
-    let file = AsyncFileDialog::new()
-        .set_title("Choose a target image")
-        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-        .pick_file()
-        .await;
+    // Build a numbered menu string
+    let mut menu = String::from("Choose an image:\n");
+    for (i, (label, _)) in BUILTIN_IMAGES.iter().enumerate() {
+        menu.push_str(&format!("  {}) {label}\n", i + 1));
+    }
+    menu.push_str(&format!("  {}) Pick a custom file...", BUILTIN_IMAGES.len() + 1));
 
-    match file {
-        Some(handle) => {
-            let name = handle.file_name();
-            let bytes = handle.read().await;
-            ChosenImage::from_raw_bytes(&bytes, name)
-        }
-        None => {
-            // No file picked — use embedded default
-            let bytes = include_bytes!("../assets/mona_lisa.png");
-            ChosenImage::from_raw_bytes(bytes, DEFAULT_IMAGE.to_string())
+    let result = window
+        .prompt_with_message_and_default(&menu, "1")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let choice: usize = result.trim().parse().unwrap_or(1);
+
+    if choice >= 1 && choice <= BUILTIN_IMAGES.len() {
+        let (_label, filename) = BUILTIN_IMAGES[choice - 1];
+        let bytes: &[u8] = match filename {
+            "mona_lisa.png" => include_bytes!("../assets/mona_lisa.png"),
+            "pearl.png" => include_bytes!("../assets/pearl.png"),
+            _ => include_bytes!("../assets/mona_lisa.png"),
+        };
+        ChosenImage::from_raw_bytes(bytes, filename.to_string())
+    } else {
+        // Custom file picker
+        use rfd::AsyncFileDialog;
+        let file = AsyncFileDialog::new()
+            .set_title("Choose a target image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+            .pick_file()
+            .await;
+
+        match file {
+            Some(handle) => {
+                let name = handle.file_name();
+                let bytes = handle.read().await;
+                ChosenImage::from_raw_bytes(&bytes, name)
+            }
+            None => {
+                // No file picked — fall back to Mona Lisa
+                let bytes = include_bytes!("../assets/mona_lisa.png");
+                ChosenImage::from_raw_bytes(bytes, DEFAULT_IMAGE.to_string())
+            }
         }
     }
 }
